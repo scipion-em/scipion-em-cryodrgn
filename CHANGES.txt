@@ -1,3 +1,11 @@
+3.14.0:
+    - add v4.3.2 and make it the default
+    - training VAE: output particles with the latent variables of the last epoch, keeping the ids of the input particles
+    - training VAE: new parameters (beta, seed, mixed precision, lazy loading, additional arguments), circular mask and batch size as in cryoDRGN defaults, do not run cryodrgn analyze after the training
+    - analyze results: use the latent variables and weights of the analysed epoch, fix the epoch and volume numbering since v3.5, fix the GPU selection
+    - ab initio: use abinit_homo_old and abinit_het_old since v4.2
+    - read pkl files written with NumPy 2
+    - use phase shift of the particles when available
 3.13.1:
     - add v3.4.3
     - fix #56

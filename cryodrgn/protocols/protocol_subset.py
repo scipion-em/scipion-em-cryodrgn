@@ -27,11 +27,11 @@
 # *
 # **************************************************************************
 
-import pickle
 import pyworkflow.protocol.params as params
 from pwem.protocols import ProtProcessParticles, ProtFlexBase
 from pyworkflow.constants import PROD
 from cryodrgn.constants import CRYODRGN
+from cryodrgn.utils.utils import loadPkl
 
 class CryoDrgnProtSubset(ProtProcessParticles, ProtFlexBase):
     """ CryoDrgn protocol to make a particles subset using a pkl file. """
@@ -100,9 +100,7 @@ class CryoDrgnProtSubset(ProtProcessParticles, ProtFlexBase):
     # --------------------------- UTILS functions -----------------------------
     def _getParticlesIndices(self):
         """ Get zero-based indices of particles. """
-        with open(self.pklFile.get(), "rb") as f:
-            x = pickle.load(f)
-        return x
+        return loadPkl(self.pklFile.get())
 
     def _updateItem(self, item, index):
         if index not in self._getParticlesIndices():

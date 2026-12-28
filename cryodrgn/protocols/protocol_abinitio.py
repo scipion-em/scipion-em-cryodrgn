@@ -25,7 +25,6 @@
 # *  e-mail address 'scipion@cnb.csic.es'
 # *
 # **************************************************************************
-import pickle
 from pwem.constants import ALIGN_PROJ, ALIGN_NONE
 import pyworkflow.utils as pwutils
 import pyworkflow.protocol.params as params
@@ -35,6 +34,7 @@ from pyworkflow.constants import PROD
 from pwem.protocols import ProtProcessParticles, ProtFlexBase
 from .. import Plugin
 from ..constants import *
+from ..utils.utils import loadPkl, fillParticlesFlex
 
 convert = Domain.importFromPlugin('relion.convert', doRaise=True)
 
@@ -130,7 +130,7 @@ class CryoDrgnProtAbinitio(ProtProcessParticles, ProtFlexBase):
                        label='Number of nodes in hidden layers')
 
         form.addSection(label='Network parameters')
-        form.addParam('batchSize', params.IntParam, default=8,
+        form.addParam('batchSize', params.IntParam, default=16,
                       condition='not doContinue',
                       label="Batch size",
                       help="Minibatch size for training")
@@ -152,7 +152,7 @@ class CryoDrgnProtAbinitio(ProtProcessParticles, ProtFlexBase):
                       label="Invert",
                       help="Invert input particles?")
 
-        form.addParam('doWindow', params.BooleanParam, default=False,
+        form.addParam('doWindow', params.BooleanParam, default=True,
                       condition='not doContinue',
                       expertLevel=params.LEVEL_ADVANCED,
                       label="Circular mask",
@@ -217,8 +217,11 @@ class CryoDrgnProtAbinitio(ProtProcessParticles, ProtFlexBase):
     def runTrainingStep(self):
         run = self._getRun()
         protType = run.protType.get()
-        program = "homo" if protType == AB_INITIO_HOMO else "het"
-        self._runProgram("abinit_" + program, self._getTrainingArgs(protType))
+        program = "abinit_homo" if protType == AB_INITIO_HOMO else "abinit_het"
+        if Plugin.versionGE(V4_3_2):
+            # cryodrgn abinit is cryoDRGN-AI since v4.2
+            program += "_old"
+        self._runProgram(program, self._getTrainingArgs(protType))
 
     def createOutputStep(self):
         """ Creating a set of particles with z_values. """
@@ -227,20 +230,8 @@ class CryoDrgnProtAbinitio(ProtProcessParticles, ProtFlexBase):
         inputSet = self._getInputParticles()
 
         if protType == AB_INITIO_HETERO:
-            zValues = iter(self._getParticlesZvalues())
             outImgSet = self._createSetOfParticlesFlex(progName=CRYODRGN)
-            outImgSet.copyInfo(inputSet)
-            outImgSet.setHasCTF(inputSet.hasCTF())
-            outImgSet.getFlexInfo().setProgName(CRYODRGN)
-
-            for particle, zValue in zip(inputSet, zValues):
-                outParticle = emobj.ParticleFlex(progName=CRYODRGN)
-                outParticle.copyInfo(particle)
-                outParticle.getFlexInfo().setProgName(CRYODRGN)
-
-                outParticle.setZFlex(list(zValue))
-
-                outImgSet.append(outParticle)
+            fillParticlesFlex(outImgSet, inputSet, self._getParticlesZvalues())
 
             outImgSet.getFlexInfo().setAttr(WEIGHTS, self._getFileName('weights_final'))
             outImgSet.getFlexInfo().setAttr(CONFIG, self._getFileName('config'))
@@ -253,7 +244,8 @@ class CryoDrgnProtAbinitio(ProtProcessParticles, ProtFlexBase):
             fn = self._getOutputDir("volumes.sqlite")
             vols = emobj.SetOfVolumes(filename=fn)
             vols.setSamplingRate(inputSet.getSamplingRate())
-            for epoch in range(self.numEpochs.get()):
+            first = Plugin.getFirstIndex()
+            for epoch in range(first, first + self.numEpochs.get()):
                 vol = emobj.Volume()
                 vol.setFileName(self._getOutputDir(f"reconstruct.{epoch}.mrc"))
                 vol.setSamplingRate(inputSet.getSamplingRate())
@@ -310,6 +302,8 @@ class CryoDrgnProtAbinitio(ProtProcessParticles, ProtFlexBase):
 
         if run.doWindow:
             args.append(f"--window-r {run.winSize}")
+        else:
+            args.append("--no-window")
 
         if not run.doInvert:  # neg. stain only
             args.append('--uninvert-data')
@@ -328,6 +322,10 @@ class CryoDrgnProtAbinitio(ProtProcessParticles, ProtFlexBase):
             if len(self.getGpuList()) > 1:  # only for hetero
                 args.append('--multigpu')
 
+            if Plugin.versionGE(V3_5_2):
+                # the analysis is done by the analyze protocol
+                args.append("--no-analysis")
+
         return args
 
     def _getRun(self):
@@ -344,9 +342,12 @@ class CryoDrgnProtAbinitio(ProtProcessParticles, ProtFlexBase):
     def _getParseCtfArgs(self):
         args = [
             self._getFileName('input_parts'),
-            f"-o {self._getFileName('input_ctfs')}",
-            "--ps 0"  # required due to cryodrgn parsing bug
+            f"-o {self._getFileName('input_ctfs')}"
         ]
+
+        if not self._getInputParticles().getFirstItem().getCTF().hasPhaseShift():
+            # cryodrgn requires the phase shift
+            args.append("--ps 0")
 
         return args
 
@@ -359,11 +360,7 @@ class CryoDrgnProtAbinitio(ProtProcessParticles, ProtFlexBase):
         Read from z.pkl file the particles z_values
         :return: a numpy array with the particles z_values
         """
-        zEpochFile = self._getFileName("z_final")
-        with open(zEpochFile, 'rb') as f:
-            zValues = pickle.load(f)
-
-        return zValues
+        return loadPkl(self._getFileName("z_final"))
 
     def _getOutputDir(self, *paths):
         return self._getExtraPath("output", *paths)

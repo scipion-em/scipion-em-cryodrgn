@@ -28,8 +28,8 @@
 # **************************************************************************
 
 import os
+import re
 import numpy as np
-import pickle
 import pyworkflow.utils as pwutils
 from pyworkflow.object import *
 import pyworkflow.protocol.params as params
@@ -40,6 +40,7 @@ from pwem.emlib.image import ImageHandler
 from pwem.protocols import ProtProcessParticles, ProtFlexBase
 from .. import Plugin
 from ..constants import *
+from ..utils.utils import loadPkl, fillParticlesFlex
 
 
 class CryoDrgnProtAnalyze(ProtProcessParticles, ProtFlexBase):
@@ -183,15 +184,11 @@ class CryoDrgnProtAnalyze(ProtProcessParticles, ProtFlexBase):
         inputProt = self._getInputProt()
         inputProt._createFilenameTemplates()
 
-        if self.inputEpoch == EPOCH_LAST:
-            self._epoch = self._getLastEpoch()
-        else:
-            self._epoch = self.epochNum.get() - 1
-
+        self._epoch = self._getEpoch()
         self._createFilenameTemplates()
 
-        self.weights = self._getInputProt()._getFileName('weights_final')
-        self.config = self._getInputProt()._getFileName('config')
+        self.weights = inputProt._getFileName('weights', epoch=self._epoch)
+        self.config = inputProt._getFileName('config')
 
         if self.doLandscape and self.hasMultLatentVars():
             self._insertFunctionStep(self.convertInputStep, needsGPU=False)
@@ -214,9 +211,10 @@ class CryoDrgnProtAnalyze(ProtProcessParticles, ProtFlexBase):
 
         self._runProgram('analyze', self._getAnalyzeArgs(epoch))
 
-        pwutils.makePath(self._getOutputDir(f'landscape.{epoch}'))
-        pwutils.copyFile(self._getFileName('umaps'),
-                         self._getOutputDir(f'landscape.{epoch}/umap.pkl'))
+        if os.path.exists(self._getFileName('umaps')):
+            pwutils.makePath(self._getOutputDir(f'landscape.{epoch}'))
+            pwutils.copyFile(self._getFileName('umaps'),
+                             self._getOutputDir(f'landscape.{epoch}/umap.pkl'))
 
         if self.doGraphTraversal and self.hasMultLatentVars():
             self._runProgram('graph_traversal', self._getGraphArgs())
@@ -228,19 +226,8 @@ class CryoDrgnProtAnalyze(ProtProcessParticles, ProtFlexBase):
     def createOutputStep(self):
         # Creating a set of particles with z_values.
         inSet = self._getInputParticles()
-        zIterValues = iter(self._getParticlesZvalues())
-
         outSet = self._createSetOfParticlesFlex(progName=CRYODRGN)
-        outSet.copyInfo(inSet)
-        outSet.setHasCTF(inSet.hasCTF())
-        outSet.getFlexInfo().setProgName(CRYODRGN)
-
-        for particle, zValue in zip(inSet, zIterValues):
-            outParticle = emobj.ParticleFlex(progName=CRYODRGN)
-            outParticle.copyInfo(particle)
-            outParticle.getFlexInfo().setProgName(CRYODRGN)
-            outParticle.setZFlex(list(zValue))
-            outSet.append(outParticle)
+        fillParticlesFlex(outSet, inSet, self._getParticlesZvalues())
 
         outSet.getFlexInfo().setAttr(WEIGHTS, String(self.weights))
         outSet.getFlexInfo().setAttr(CONFIG, String(self.config))
@@ -288,11 +275,10 @@ class CryoDrgnProtAnalyze(ProtProcessParticles, ProtFlexBase):
                 errors.append("Cannot analyze ab initio homogeneous run!")
 
         if self.inputEpoch == EPOCH_SELECTION:
-            inputProt._createFilenameTemplates()
-            ep = self.epochNum.get() - 1
-            total = self._getLastEpoch()
-            if ep > total:
-                errors.append(f"You can analyse only epochs 1-{total + 1}")
+            first = Plugin.getFirstIndex()
+            last = self._getLastEpoch()
+            if not first <= self._getEpoch() <= last:
+                errors.append(f"You can analyse only epochs 1-{last - first + 1}")
 
         if self.doDownsample:
             origBox = self._getBoxSize()
@@ -320,7 +306,6 @@ class CryoDrgnProtAnalyze(ProtProcessParticles, ProtFlexBase):
             f"{epoch}",
             f"-o {self._getOutputDir(f'analyze.{epoch}')}",
             f"--Apix {self._getSamplingRate()}",
-            f"--device {self.gpuList.get()}",
             f"-d {self.boxSize}" if self.doDownsample else "",
             f"--ksample {self.ksamples}" if self.hasMultLatentVars() else "",
             f"--pc {self.pc}" if self.hasMultLatentVars() else ""
@@ -329,7 +314,7 @@ class CryoDrgnProtAnalyze(ProtProcessParticles, ProtFlexBase):
 
     def _getGraphArgs(self):
         args = [
-            self._getInputProt()._getFileName('z_final'),
+            self._getInputProt()._getFileName('z', epoch=self._epoch),
             f"--anchors {self._getFileName('kmeans_centers', ksamples=self.ksamples)}",
             f"--outtxt {self._getFileName('graph_pathZ')}",
             f"--outind {self._getFileName('graph_path')}"
@@ -338,8 +323,8 @@ class CryoDrgnProtAnalyze(ProtProcessParticles, ProtFlexBase):
 
     def _getEvalArgs(self):
         args = [
-            self._getInputProt()._getFileName('weights_final'),
-            f"-c {self._getInputProt()._getFileName('config')}",
+            self.weights,
+            f"-c {self.config}",
             f"--zfile {self._getFileName('graph_pathZ')}",
             f"-o {self._getFileName('graph_vols')}"
         ]
@@ -351,7 +336,6 @@ class CryoDrgnProtAnalyze(ProtProcessParticles, ProtFlexBase):
             f"{epoch}",
             f"-o {self._getOutputDir(f'landscape.{epoch}')}",
             f"--Apix {self._getSamplingRate()}",
-            f"--device {self.gpuList.get()}",
             "--skip-umap",
             f"-N {self.numVols}",
             f"--linkage {self.getEnumText('linkage')}",
@@ -372,11 +356,9 @@ class CryoDrgnProtAnalyze(ProtProcessParticles, ProtFlexBase):
 
     def _getParticlesZvalues(self):
         """
-        Read from z.npz file the particles z_values
+        Read from z.pkl file the particles z_values of the analysed epoch
         """
-        zfile = self._getInputProt()._getFileName('z_final')
-        zValues = pickle.load(open(zfile, "rb"))
-        return zValues
+        return loadPkl(self._getInputProt()._getFileName('z', epoch=self._epoch))
 
     def _getVolumes(self):
         """ Returns a list of volume names and their zValues. """
@@ -393,12 +375,13 @@ class CryoDrgnProtAnalyze(ProtProcessParticles, ProtFlexBase):
             zValue = 'z_values'
             zValues = self._getVolumeZvalues(self._getFileName(zValue))
 
-        for volId in range(num):
+        first = Plugin.getFirstIndex()
+        for volId in range(first, first + num):
             if self.hasMultLatentVars():
                 volFn = self._getFileName(fn, ksamples=num, epoch=self._epoch,
-                                          id=volId + 1)
+                                          id=volId)
             else:
-                volFn = self._getFileName(fn, epoch=self._epoch, id=volId + 1)
+                volFn = self._getFileName(fn, epoch=self._epoch, id=volId)
 
             if os.path.exists(volFn):
                 vols.append(volFn)
@@ -486,11 +469,16 @@ class CryoDrgnProtAnalyze(ProtProcessParticles, ProtFlexBase):
     def _getInputProt(self):
         return self.inputProt.get()
 
+    def _getEpoch(self):
+        """ Return the epoch to analyse, as numbered in cryoDRGN files. """
+        if self.inputEpoch == EPOCH_LAST:
+            return self._getLastEpoch()
+        else:
+            return self.epochNum.get() - 1 + Plugin.getFirstIndex()
+
     def _getLastEpoch(self):
+        """ Return the last saved epoch, as numbered in cryoDRGN files. """
         outDir = self._getInputProt()._getExtraPath("output")
-        files = [file for file in os.listdir(outDir) if file.startswith("weights")]
-        print(os.path.basename(files[0]))
-        if len(files) != 0:
-            epochs = [os.path.basename(file).split('.')[1] for file in files]
-            lastEpoch = max([int(epoch) for epoch in epochs if epoch != "pkl"])
-        return lastEpoch
+        matches = [re.fullmatch(r"weights\.(\d+)\.pkl", fn)
+                   for fn in os.listdir(outDir)]
+        return max(int(m.group(1)) for m in matches if m)

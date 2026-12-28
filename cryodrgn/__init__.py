@@ -32,7 +32,7 @@ from pyworkflow import Config, TOMO
 from .constants import *
 
 
-__version__ = '3.13.1'
+__version__ = '3.14.0'
 _references = ['Zhong2020', 'Zhong2021', 'Zhong2021b', 'Kinman2022']
 _logo = "cryodrgn_logo.png"
 
@@ -139,3 +139,9 @@ class Plugin(pwem.Plugin):
         if VERSIONS.index(v1) < VERSIONS.index(version):
             return False
         return True
+
+    @classmethod
+    def getFirstIndex(cls):
+        """ Return the index of the first epoch and of the first volume
+        in cryoDRGN output file names: 0 before v3.5, 1 since then. """
+        return 1 if cls.versionGE(V3_5_2) else 0

@@ -79,6 +79,7 @@ class TestWorkflowCryoDrgn(TestWorkflow):
         print(magentaStr("\n==> Testing cryoDRGN - analyze results:"))
         protAnalyze = self.newProtocol(CryoDrgnProtAnalyze, **kwargs)
         protAnalyze.inputProt.set(protTrain)
+        protAnalyze.inputParticles.set(protTrain.inputParticles)
 
         return self.launchProtocol(protAnalyze)
 
@@ -96,15 +97,17 @@ class TestWorkflowCryoDrgn(TestWorkflow):
         self.assertIsNotNone(protPreprocess2._possibleOutputs.Particles.name)
 
         protTraining = self._runTraining(protPreprocess2, numEpochs=3, zDim=2)
-        self.assertIsNotNone(protTraining._possibleOutputs.Particles.name)
+        self.assertSetSize(protTraining.Particles,
+                           protPreprocess2.Particles.getSize())
 
         protAbinitio = self._runAbinitio(protPreprocess2, "hetero",
                                          numEpochs=2, zDim=2)
-        self.assertIsNotNone(protAbinitio._possibleOutputs.Particles.name)
+        self.assertIsNotNone(protAbinitio.outputParticles)
 
         protAbinitio2 = self._runAbinitio(protPreprocess2, "homo",
                                           numEpochs=2, zDim=1, protType=0)
-        self.assertIsNotNone(protAbinitio2._possibleOutputs.Volumes.name)
+        self.assertIsNotNone(protAbinitio2.outputVolume)
 
         protAnalyze = self._runAnalyze(protTraining)
-        self.assertIsNotNone(protAnalyze._possibleOutputs.Volumes.name)
+        self.assertIsNotNone(protAnalyze.outputParticles)
+        self.assertIsNotNone(protAnalyze.outputVolumes)
