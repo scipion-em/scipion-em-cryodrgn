@@ -61,7 +61,7 @@ class CryoDrgnViewer(EmProtocolViewer):
                 'pca_volN': out('../pc%(pc)d/vol_%(id)03d.mrc'),
                 'umap_pcN': out('../pc%(pc)d/umap.png'),
                 'umap_pcN_traversal': out('../pc%(pc)d/umap_traversal_connected.png'),
-                'graph_vol': out('../graph_traversal/vol_000.mrc'),
+                'graph_vol': out('../graph_traversal/vol_%03d.mrc' % Plugin.getFirstIndex()),
                 'notebook': out('../cryoDRGN_filtering.ipynb')
             })
             if self.protocol.doLandscape:
@@ -209,7 +209,7 @@ class CryoDrgnViewer(EmProtocolViewer):
         """ Create a chimera script to visualize selected volumes. """
         prot = self.protocol
         if key == 'kmeans':
-            vols = list(prot.Volumes.getFiles())
+            vols = list(prot.outputVolumes.getFiles())
         elif key == 'pca':
             vols = self._getVolumesNamesPCA()
         elif key == 'graph':
@@ -292,9 +292,10 @@ class CryoDrgnViewer(EmProtocolViewer):
     def _getVolumesNamesPCA(self):
         """ Get filenames for 10 output volumes along PCX. """
         names = []
+        first = Plugin.getFirstIndex()
         vols = [self._getFileName('pca_volN',
                                   pc=self.pcNum,
-                                  id=i) for i in range(10)]
+                                  id=i) for i in range(first, first + 10)]
         for fn in vols:
             if os.path.exists(fn):
                 names.append(fn)

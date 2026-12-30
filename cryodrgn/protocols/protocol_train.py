@@ -26,23 +26,32 @@
 # *
 # **************************************************************************
 
-import pickle
+from enum import Enum
+
 from pwem.constants import ALIGN_PROJ, ALIGN_NONE
 import pyworkflow.utils as pwutils
 import pyworkflow.protocol.params as params
 from pyworkflow.plugin import Domain
 from pyworkflow.constants import PROD
+from pwem.objects import SetOfParticlesFlex
 from pwem.protocols import ProtProcessParticles, ProtFlexBase
 from .. import Plugin
 from ..constants import *
+from ..utils.utils import loadPkl, fillParticlesFlex
 
 convert = Domain.importFromPlugin('relion.convert', doRaise=True)
+
+
+class outputs(Enum):
+    Particles = SetOfParticlesFlex
+
 
 class CryoDrgnProtTrain(ProtProcessParticles, ProtFlexBase):
     """ Protocol to train cryoDRGN neural network. """
 
     _label = 'training VAE'
     _devStatus = PROD
+    _possibleOutputs = outputs
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -119,7 +128,7 @@ class CryoDrgnProtTrain(ProtProcessParticles, ProtFlexBase):
                        label='Number of nodes in hidden layers')
 
         form.addSection('Network parameters')
-        form.addParam('batchSize', params.IntParam, default=8,
+        form.addParam('batchSize', params.IntParam, default=16,
                       condition='not doContinue',
                       label="Batch size",
                       help="Minibatch size for training")
@@ -135,13 +144,27 @@ class CryoDrgnProtTrain(ProtProcessParticles, ProtFlexBase):
                       label="Weight decay",
                       help="Weight decay for Adam optimizer")
 
+        form.addParam('beta', params.StringParam, default='',
+                      condition='not doContinue',
+                      expertLevel=params.LEVEL_ADVANCED,
+                      label="KL divergence weight (beta)",
+                      help="Constant weight of the KL divergence term of "
+                           "the loss or name of a beta schedule. Leave it "
+                           "empty to use the default value: 1 / zdim.")
+
+        form.addParam('seed', params.IntParam, default=-1,
+                      condition='not doContinue',
+                      expertLevel=params.LEVEL_ADVANCED,
+                      label="Random seed",
+                      help="Use a negative value for a random seed.")
+
         form.addParam('doInvert', params.BooleanParam, default=True,
                       condition='not doContinue',
                       expertLevel=params.LEVEL_ADVANCED,
                       label="Invert",
                       help="Invert input particles?")
 
-        form.addParam('doWindow', params.BooleanParam, default=False,
+        form.addParam('doWindow', params.BooleanParam, default=True,
                       condition='not doContinue',
                       expertLevel=params.LEVEL_ADVANCED,
                       label="Circular mask",
@@ -152,6 +175,22 @@ class CryoDrgnProtTrain(ProtProcessParticles, ProtFlexBase):
                       condition='doWindow and not doContinue',
                       label="Window size",
                       help="Circular windowing mask inner radius")
+
+        form.addParam('useAmp', params.BooleanParam, default=True,
+                      label="Use mixed-precision training?",
+                      help="Mixed-precision training is faster. It is not "
+                           "used when the box size is not divisible by 8.")
+
+        form.addParam('lazyLoad', params.BooleanParam, default=False,
+                      label="Use lazy loading?",
+                      help="Lazy loading if full dataset is too large to "
+                           "fit in memory.")
+
+        form.addParam('extraParams', params.StringParam, default='',
+                      expertLevel=params.LEVEL_ADVANCED,
+                      label="Additional arguments",
+                      help="Here you can provide all extra command-line "
+                           "parameters. See *cryodrgn train_vae -h* for help.")
 
         form.addHidden(params.GPU_LIST, params.StringParam, default='0',
                        label="Choose GPU IDs",
@@ -174,6 +213,7 @@ class CryoDrgnProtTrain(ProtProcessParticles, ProtFlexBase):
             self._insertFunctionStep(self.convertInputStep, needsGPU=False)
 
         self._insertFunctionStep(self.runTrainingStep, needsGPU=True)
+        self._insertFunctionStep(self.createOutputStep, needsGPU=False)
 
     # --------------------------- STEPS functions -----------------------------
 
@@ -198,6 +238,21 @@ class CryoDrgnProtTrain(ProtProcessParticles, ProtFlexBase):
     def runTrainingStep(self):
         self._runProgram('train_vae', self._getTrainingArgs())
 
+    def createOutputStep(self):
+        """ Create a set of particles with the z values of the last epoch. """
+        inputSet = self._getInputParticles()
+        outImgSet = self._createSetOfParticlesFlex(progName=CRYODRGN)
+        fillParticlesFlex(outImgSet, inputSet, self._getParticlesZvalues())
+
+        flexInfo = outImgSet.getFlexInfo()
+        flexInfo.setAttr(WEIGHTS, self._getFileName('weights_final'))
+        flexInfo.setAttr(CONFIG, self._getFileName('config'))
+        flexInfo.setAttr(ZDIM, self._getRun().zDim.get())
+
+        self._defineOutputs(**{outputs.Particles.name: outImgSet})
+        self._defineSourceRelation(self._getInputParticles(pointer=True),
+                                   outImgSet)
+
     # --------------------------- INFO functions ------------------------------
     def _summary(self):
         summary = [f"Training VAE for {self.numEpochs} epochs."]
@@ -207,27 +262,24 @@ class CryoDrgnProtTrain(ProtProcessParticles, ProtFlexBase):
     def _validate(self):
         errors = super()._validate()
 
-        if not self._inputHasAlign():
-            errors.append("Input particles have no alignment information!")
-
-        if not self.doContinue:
-            if self.zDim == 1:
-                errors.append("Latent variable must be >1 for "
-                              "heterogeneous reconstruction")
-        else:
+        if self.doContinue:
             if not self.continueRun.hasValue():
                 errors.append("Select the input run to continue from!")
+                return errors
 
             prevEpochs = self.continueRun.get().numEpochs.get()
             if self.numEpochs <= prevEpochs:
                 errors.append(f"Number of epochs must be larger than {prevEpochs} "
                               "that are already completed!")
 
+        if not self._inputHasAlign():
+            errors.append("Input particles have no alignment information!")
+
         return errors
 
     # --------------------------- UTILS functions -----------------------------
     def _getTrainingArgs(self):
-        run = self.continueRun.get() if self.doContinue else self
+        run = self._getRun()
 
         args = [
             self._getFileName('input_parts'),
@@ -236,9 +288,9 @@ class CryoDrgnProtTrain(ProtProcessParticles, ProtFlexBase):
             f"--zdim {run.zDim}",
             f"-o {self._getOutputDir()}",
             f"-n {self.numEpochs}",
-            f"--lr {self.learningRate}",
-            f"--wd {self.weightDecay}",
-            f"--batch-size {self.batchSize}",
+            f"--lr {run.learningRate}",
+            f"--wd {run.weightDecay}",
+            f"--batch-size {run.batchSize}",
             f"--max-threads {self.numberOfThreads}",
             f"--enc-layers {run.qLayers}",
             f"--enc-dim {run.qDim}",
@@ -250,15 +302,33 @@ class CryoDrgnProtTrain(ProtProcessParticles, ProtFlexBase):
 
         if run.doWindow:
             args.append(f"--window-r {run.winSize}")
+        else:
+            args.append("--no-window")
 
         if not run.doInvert:  # neg. stain only
             args.append('--uninvert-data')
 
+        if run.beta.get():
+            args.append(f"--beta {run.beta}")
+
+        if run.seed >= 0:
+            args.append(f"--seed {run.seed}")
+
+        if self.lazyLoad:
+            args.append("--lazy")
+
         if len(self.getGpuList()) > 1:
             args.append('--multigpu')
 
-        if self._getInputParticles().getXDim() % 8 != 0:
+        if not self.useAmp or self._getInputParticles().getXDim() % 8 != 0:
             args.append("--no-amp")
+
+        if Plugin.versionGE(V3_5_2):
+            # the analysis is done by the analyze protocol
+            args.append("--no-analysis")
+
+        if self.extraParams.get():
+            args.append(self.extraParams.get())
 
         return args
 
@@ -273,9 +343,12 @@ class CryoDrgnProtTrain(ProtProcessParticles, ProtFlexBase):
     def _getParseCtfArgs(self):
         args = [
             self._getFileName('input_parts'),
-            f"-o {self._getFileName('input_ctfs')}",
-            "--ps 0"  # required due to cryodrgn parsing bug
+            f"-o {self._getFileName('input_ctfs')}"
         ]
+
+        if not self._getInputParticles().getFirstItem().getCTF().hasPhaseShift():
+            # cryodrgn requires the phase shift
+            args.append("--ps 0")
 
         return args
 
@@ -288,24 +361,21 @@ class CryoDrgnProtTrain(ProtProcessParticles, ProtFlexBase):
         Read from z.pkl file the particles z_values
         :return: a numpy array with the particles z_values
         """
-        zEpochFile = self._getFileName("z_final")
-        with open(zEpochFile, 'rb') as f:
-            zValues = pickle.load(f)
+        return loadPkl(self._getFileName("z_final"))
 
-        return zValues
+    def _getRun(self):
+        """ Return the run that defines the parameters of the model. """
+        run = self
+        while run.doContinue and run.continueRun.hasValue():
+            run = run.continueRun.get()
 
-    def _setZValues(self, item, row=None):
-        item.getFlexInfo().setProgName(CRYODRGN)
-        item.setZFlex(list(row))
+        return run
 
     def _getOutputDir(self, *paths):
         return self._getExtraPath("output", *paths)
 
     def _getInputParticles(self, pointer=False):
-        if self.doContinue and self.continueRun.hasValue():
-            parts = self.continueRun.get().inputParticles
-        else:
-            parts = self.inputParticles
+        parts = self._getRun().inputParticles
 
         return parts if pointer else parts.get()
 

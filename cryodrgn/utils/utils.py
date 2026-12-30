@@ -27,12 +27,54 @@
 # **************************************************************************
 
 import os
+import pickle
 import numpy as np
 
 from pyworkflow.utils.process import runJob
+from pwem.objects import ParticleFlex
 import cryodrgn
 from cryodrgn import Plugin
 from cryodrgn.constants import *
+
+
+class _NumpyUnpickler(pickle.Unpickler):
+    """ Unpickler for arrays saved with a NumPy version different from
+    the one of Scipion: NumPy 2 renamed numpy.core as numpy._core. """
+
+    def find_class(self, module, name):
+        if module.split('.')[:2] == ['numpy', '_core'] and not hasattr(np, '_core'):
+            module = module.replace('numpy._core', 'numpy.core', 1)
+        return super().find_class(module, name)
+
+
+def loadPkl(fn):
+    """ Load a pkl file written by cryoDRGN. """
+    with open(fn, 'rb') as f:
+        return _NumpyUnpickler(f).load()
+
+
+def fillParticlesFlex(outSet, inSet, zValues):
+    """ Fill a SetOfParticlesFlex with the particles of the input set,
+    keeping their ids, and their latent variables.
+    :param outSet: output SetOfParticlesFlex
+    :param inSet: input set of particles
+    :param zValues: latent variables of the particles, sorted by particle id
+    """
+    if len(zValues) != inSet.getSize():
+        raise ValueError(f"Got {len(zValues)} latent vectors for "
+                         f"{inSet.getSize()} input particles.")
+
+    outSet.copyInfo(inSet)
+    outSet.setHasCTF(inSet.hasCTF())
+    outSet.getFlexInfo().setProgName(CRYODRGN)
+
+    for particle, zValue in zip(inSet.iterItems(), zValues):
+        outParticle = ParticleFlex(progName=CRYODRGN)
+        outParticle.copyInfo(particle)
+        outParticle.setObjId(particle.getObjId())
+        outParticle.getFlexInfo().setProgName(CRYODRGN)
+        outParticle.setZFlex(list(zValue))
+        outSet.append(outParticle)
 
 
 def generateVolumes(zValues, weights, config, outdir, apix=1, flip=False,
